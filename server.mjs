@@ -411,17 +411,32 @@ function publicMission(row, isAdmin){
   return base;
 }
 function publicClue(row, isAdmin){
-  if (row.visibility==='secreto' && !isAdmin) return null;
+  if (!isAdmin){
+    if (row.visibility==='secreto') return null;
+    // conteúdo do mestre (o que a pista revela, pra qual missão aponta, o que a libera) nunca vai pro agente
+    return { id: row.id, missionId: row.mission_id, text: row.text, category: row.category, visibility: 'publico', found: !!row.found, order: row.order_idx };
+  }
   return { id: row.id, missionId: row.mission_id, text: row.text, category: row.category,
     reveals: row.reveals, revealsMissionId: row.reveals_mission_id, visibility: row.visibility,
     unlockedByClueId: row.unlocked_by_clue_id, found: !!row.found, order: row.order_idx };
+}
+// Revelação gradual: uma pista com "liberada por" só aparece pro agente depois que a pista-mãe foi marcada como encontrada.
+function filterVisibleClues(rows, isAdmin){
+  if (isAdmin) return rows.map(c => publicClue(c, true));
+  const byId = new Map(rows.map(c => [c.id, c]));
+  return rows.filter(c => {
+    if (c.visibility==='secreto') return false;
+    if (!c.unlocked_by_clue_id) return true;
+    const parent = byId.get(c.unlocked_by_clue_id);
+    return !!(parent && parent.found);
+  }).map(c => publicClue(c, false));
 }
 async function missionWithClues(id, isAdmin){
   const row = await get('SELECT * FROM missions WHERE id=?', [id]);
   if (!row) return null;
   const m = publicMission(row, isAdmin);
   const clueRows = await all('SELECT * FROM mission_clues WHERE mission_id=? ORDER BY order_idx', [id]);
-  m.clues = clueRows.map(c => publicClue(c, isAdmin)).filter(Boolean);
+  m.clues = filterVisibleClues(clueRows, isAdmin);
   return m;
 }
 
@@ -756,7 +771,7 @@ async function attachClues(rows, isAdmin){
   }
   return rows.map(row => {
     const m = publicMission(row, isAdmin);
-    m.clues = (byMission.get(row.id)||[]).map(c => publicClue(c, isAdmin)).filter(Boolean);
+    m.clues = filterVisibleClues(byMission.get(row.id)||[], isAdmin);
     return m;
   });
 }
@@ -786,12 +801,13 @@ app.get('/api/missions', auth, ah(async (req, res) => res.json({ missions: await
 app.get('/api/live/poll', auth, ah(async (req, res) => {
   const user = req.user, isAdmin = user.role==='admin';
   const level = req.query.level ? Number(req.query.level) : null;
-  const [snapshot, camp, round, activeMissions, sharedFeed, news, missions] = await Promise.all([
+  const [snapshot, camp, round, activeMissions, sharedFeed, news, missions, mapMissions] = await Promise.all([
     buildSnapshot(user), buildCampaign(user), buildRoundCurrent(user), listMissions(user, { status:'active' }),
     buildSharedFeed(user), readSharedValue(user, 'karsk:news'),
-    (isAdmin && level) ? listMissions(user, { level }) : Promise.resolve(null)
+    (isAdmin && level) ? listMissions(user, { level }) : Promise.resolve(null),
+    buildMapMissions(user)
   ]);
-  res.json({ snapshot, campaign: camp.campaign, alerts: camp.alerts || [], round, activeMissions, sharedFeed: sharedFeed.files, news, missions });
+  res.json({ snapshot, campaign: camp.campaign, alerts: camp.alerts || [], round, activeMissions, sharedFeed: sharedFeed.files, news, missions, mapMissions });
 }));
 
 app.post('/api/missions', auth, admin, ah(async (req, res) => {
@@ -887,12 +903,76 @@ app.put('/api/missions/clues/:id', auth, admin, ah(async (req, res) => {
   const reveals = req.body.reveals!==undefined ? req.body.reveals : existing.reveals;
   const visibility = req.body.visibility!==undefined ? (req.body.visibility==='secreto'?'secreto':'publico') : existing.visibility;
   const found = req.body.found!==undefined ? (req.body.found?1:0) : existing.found;
-  await run('UPDATE mission_clues SET text=?, category=?, reveals=?, visibility=?, found=? WHERE id=?', [text, category, reveals, visibility, found, req.params.id]);
+  let unlockedBy = existing.unlocked_by_clue_id, revealsMissionId = existing.reveals_mission_id;
+  if (req.body.unlockedByClueId!==undefined){
+    const pid = req.body.unlockedByClueId || null;
+    if (pid){
+      const parent = await get('SELECT * FROM mission_clues WHERE id=?', [pid]);
+      if (!parent || parent.mission_id!==existing.mission_id || pid===existing.id) return res.status(400).json({ error: 'INVALID_PARENT_CLUE' });
+      let cur = parent, steps = 0;
+      while (cur && cur.unlocked_by_clue_id && steps++ < 20){
+        if (cur.unlocked_by_clue_id===existing.id) return res.status(400).json({ error: 'CLUE_CYCLE' });
+        cur = await get('SELECT * FROM mission_clues WHERE id=?', [cur.unlocked_by_clue_id]);
+      }
+    }
+    unlockedBy = pid;
+  }
+  if (req.body.revealsMissionId!==undefined){
+    const tid = req.body.revealsMissionId || null;
+    if (tid && !(await get('SELECT id FROM missions WHERE id=?', [tid]))) return res.status(400).json({ error: 'TARGET_MISSION_NOT_FOUND' });
+    revealsMissionId = tid;
+  }
+  await run('UPDATE mission_clues SET text=?, category=?, reveals=?, visibility=?, found=?, unlocked_by_clue_id=?, reveals_mission_id=? WHERE id=?', [text, category, reveals, visibility, found, unlockedBy, revealsMissionId, req.params.id]);
+  if (found && !existing.found){
+    const m = await get('SELECT title, level FROM missions WHERE id=?', [existing.mission_id]);
+    await logCampaign(m ? m.level : 1, 'clue', `🔎 Pista encontrada em "${m ? m.title : '?'}": ${text.slice(0,120)}`);
+    broadcastLive('clue_unlocked', { missionId: existing.mission_id });
+  }
   res.json({ clue: publicClue(await get('SELECT * FROM mission_clues WHERE id=?', [req.params.id]), true) });
 }));
 app.delete('/api/missions/clues/:id', auth, admin, ah(async (req, res) => {
+  await run('UPDATE mission_clues SET unlocked_by_clue_id=NULL WHERE unlocked_by_clue_id=?', [req.params.id]);
   await run('DELETE FROM mission_clues WHERE id=?', [req.params.id]);
   res.json({ ok: true });
+}));
+
+// Duplicar missão: cópia em rascunho, com as pistas (e as ligações entre elas) e gatilhos reiniciados.
+app.post('/api/missions/:id/duplicate', auth, admin, ah(async (req, res) => {
+  const m = await get('SELECT * FROM missions WHERE id=?', [req.params.id]);
+  if (!m) return res.status(404).json({ error: 'NOT_FOUND' });
+  const clueRows = await all('SELECT * FROM mission_clues WHERE mission_id=? ORDER BY order_idx, rowid', [m.id]);
+  const now = new Date().toISOString();
+  const id = 'mis-'+crypto.randomBytes(8).toString('hex');
+  const idMap = new Map(clueRows.map(c => [c.id, 'clue-'+crypto.randomBytes(6).toString('hex')]));
+  const triggers = JSON.parse(m.triggers_json||'[]').map(t => Object.assign({}, t, { id: 't-'+crypto.randomBytes(4).toString('hex'), fired: false, clueId: t.clueId && idMap.get(t.clueId) ? idMap.get(t.clueId) : t.clueId }));
+  const row = {
+    id, code: 'K-'+String(100+Math.floor(Math.random()*900)), level: m.level, title: (m.title+' (cópia)').slice(0,200), type: m.type, loc: m.loc,
+    priority: m.priority, status: 'draft', kind: m.kind, summary_agent: m.summary_agent, summary_gm: m.summary_gm, hook: m.hook, development: m.development, climax: m.climax,
+    outcomes_json: m.outcomes_json, consequences_json: m.consequences_json, triggers_json: JSON.stringify(triggers), entity: m.entity, region_id: m.region_id, triggered_by: null,
+    created_by: req.user.username, created_at: now, updated_at: now
+  };
+  await run('INSERT INTO missions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', Object.values(row));
+  for (const c of clueRows){
+    await run('INSERT INTO mission_clues VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [idMap.get(c.id), id, c.text, c.category, c.reveals, c.reveals_mission_id, c.visibility, c.unlocked_by_clue_id ? (idMap.get(c.unlocked_by_clue_id)||null) : null, 0, c.order_idx]);
+  }
+  await logAudit(req.user.username, 'duplicar_missao', m.title);
+  res.status(201).json({ mission: await missionWithClues(id, true) });
+}));
+
+// Indicadores no mapa: só o essencial. O agente só recebe casos que ele pode saber que existem (ativos, ignorados que ele viu na votação, concluídos).
+async function buildMapMissions(user){
+  const isAdmin = user.role==='admin';
+  const rows = await all(isAdmin
+    ? "SELECT id, region_id, status, kind, type, title, summary_agent FROM missions WHERE region_id IS NOT NULL AND region_id!='' AND status!='archived'"
+    : "SELECT id, region_id, status, kind, type, title, summary_agent FROM missions WHERE region_id IS NOT NULL AND region_id!='' AND status IN ('active','ignored','completed')");
+  return rows.map(r => ({ id:r.id, regionId:r.region_id, status:r.status, kind:r.kind, type:r.type, title:r.title, summaryAgent:r.summary_agent }));
+}
+app.get('/api/missions/map', auth, ah(async (req, res) => res.json({ missions: await buildMapMissions(req.user) })));
+
+// Diário da campanha: o que os agentes podem saber (votações e resultados). Nada de gatilhos, escaladas ou alertas.
+app.get('/api/campaign/history', auth, ah(async (req, res) => {
+  const rows = await all("SELECT level, kind, text, created_at FROM campaign_log WHERE (text LIKE 'Votação #%' OR text LIKE '✅ Missão concluída%' OR text LIKE '❌ Missão fracassada%') ORDER BY created_at DESC LIMIT 200");
+  res.json({ entries: rows });
 }));
 
 /* ---- Estado da campanha ---- */
@@ -968,7 +1048,7 @@ app.post('/api/missions/:id/resolve', auth, admin, ah(async (req, res) => {
   notes.push(...await evaluateThresholdTriggers(c));
   await checkEmergencyRules(c, notes);
   await saveCampaign(c);
-  for (const n of notes) await logCampaign(c.level, 'resolve', n);
+  for (let i=0; i<notes.length; i++) await logCampaign(c.level, i===0 ? 'resolve' : 'trigger', notes[i]);
   await logAudit(req.user.username, outcome==='completed'?'concluir_missao':'fracassar_missao', m.title);
   broadcastLive('campaign_updated', {});
   res.json({ campaign: publicCampaign(c, true), notes, mission: await missionWithClues(m.id, true) });

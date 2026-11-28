@@ -246,6 +246,18 @@ svg.zone-svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible;}
 .zone-label.area-title{padding:10px 18px;border:1px solid rgba(160,127,66,0.45);background:rgba(13,11,8,0.52);pointer-events:all;cursor:pointer;transition:color 180ms ease, border-color 180ms ease, background 180ms ease, transform 180ms ease;}
 .zone-label.city-label.area-title{font-size:24px;letter-spacing:0.24em;color:var(--phosphor);border-color:var(--brass);box-shadow:0 0 18px rgba(160,127,66,0.2);}
 .zone-label.area-title:hover,.zone-label.area-title.selected{color:var(--phosphor);border-color:var(--phosphor);background:rgba(13,11,8,0.8);transform:translate(-50%,-50%) scale(1.06);}
+.mission-ind{position:absolute;width:16px;height:16px;border-radius:50%;
+  transform:translate(-50%,-50%) translate(calc(30px * var(--inv-zoom,1)), calc(-26px * var(--inv-zoom,1))) scale(var(--inv-zoom,1));
+  pointer-events:all;cursor:pointer;border:2px solid rgba(255,255,255,.85);box-shadow:0 0 10px currentColor;
+  font:700 9px/12px var(--font-mono,monospace);text-align:center;color:#fff;z-index:30;}
+.mission-ind.ind-emergency{background:#d93a3a;color:#d93a3a;animation:indPulse 1.4s ease-in-out infinite}
+.mission-ind.ind-active{background:#e0b83a;color:#e0b83a}
+.mission-ind.ind-anomaly{background:#9a6fe0;color:#9a6fe0}
+.mission-ind.ind-crime{background:#15171c;color:#cfd3dc;border-color:#cfd3dc}
+.mission-ind.ind-lob{background:#3a8fd9;color:#3a8fd9}
+.mission-ind.ind-planned{background:#5a6070;color:#5a6070;opacity:.7}
+.mission-ind.multi{width:20px;height:20px;line-height:16px}
+@keyframes indPulse{0%,100%{box-shadow:0 0 6px #d93a3a}50%{box-shadow:0 0 18px 4px #d93a3a}}
 .map-title-label{
   position:absolute;transform:translate(-50%,-50%);z-index:12;
   font-family:var(--font-display);font-size:18px;letter-spacing:0.12em;
@@ -1760,7 +1772,7 @@ const ARCHIVE_STORE_KEY = 'karsk:mission-archive';
 let NEWS_ITEMS = [];
 let MISSION_ARCHIVE = [];
 const LIVE_KEYS = {presence:'karsk:live:presence',events:'karsk:live:events',transmissions:'karsk:live:transmissions',states:'karsk:live:states'};
-const LIVE_STATE = {presence:[],events:[],transmissions:[],states:[],activeState:null,activeTab:'agents',pollHandle:null,presenceHandle:null,eventSource:null,missionRound:null,roundMissions:[],missionTally:{},myMissionVote:null,missionVoters:null,missions:[],missionLevel:1,missionSelection:new Set(),activeMissions:[],allMissions:[],campaign:null,alerts:[],levelInitialized:false};
+const LIVE_STATE = {presence:[],events:[],transmissions:[],states:[],activeState:null,activeTab:'agents',pollHandle:null,presenceHandle:null,eventSource:null,missionRound:null,roundMissions:[],missionTally:{},myMissionVote:null,missionVoters:null,missions:[],missionLevel:1,missionSelection:new Set(),activeMissions:[],allMissions:[],campaign:null,alerts:[],levelInitialized:false,mapMissions:[],showArchived:false,missionsView:'main',diaryEntries:[]};
 function liveText(value){ return escapeHTML(value == null ? '' : value); }
 function liveNow(){ return new Date().toISOString(); }
 async function loadLiveLocal(){
@@ -1827,6 +1839,7 @@ async function pollMissionUpdates(batch){
   await refreshCampaign(batch);
   await refreshMissionRound(batch);
   await refreshMissionList(batch);
+  await refreshMapMissions(batch);
   const round = LIVE_STATE.missionRound;
   const fresh = [];
   if (round){
@@ -1842,7 +1855,13 @@ async function pollMissionUpdates(batch){
   if (STATE.role!=='admin'){
     (LIVE_STATE.activeMissions||[]).forEach(m=>{
       const key = 'missionactive:'+m.id;
-      if (!SEEN_LIVE_IDS.has(key)){ SEEN_LIVE_IDS.add(key); fresh.push({kind: m.kind==='emergencial' ? 'mission_emergency' : 'mission_active', item:{id:m.id, title:m.title}}); }
+      const knownCase = SEEN_LIVE_IDS.has(key);
+      if (!knownCase){ SEEN_LIVE_IDS.add(key); fresh.push({kind: m.kind==='emergencial' ? 'mission_emergency' : 'mission_active', item:{id:m.id, title:m.title}}); }
+      // pista liberada em um caso que o agente já conhecia (revelação gradual) também avisa
+      (m.clues||[]).forEach(c=>{
+        const ck = 'clue:'+c.id;
+        if (!SEEN_LIVE_IDS.has(ck)){ SEEN_LIVE_IDS.add(ck); if (knownCase) fresh.push({kind:'clue', item:{id:c.id, title:'Nova pista em "'+m.title+'": '+c.text}}); }
+      });
     });
   } else {
     (LIVE_STATE.alerts||[]).forEach(a=>{
@@ -1864,7 +1883,7 @@ async function fetchLiveBatch(){
 function liveStateSig(){
   return JSON.stringify([LIVE_STATE.activeTab, STATE.role, LIVE_STATE.presence.map(p=>{ const q=Object.assign({},p); delete q.lastSeen; return q; }), LIVE_STATE.events, LIVE_STATE.transmissions, LIVE_STATE.states,
     LIVE_STATE.campaign, LIVE_STATE.alerts, LIVE_STATE.missionRound, LIVE_STATE.roundMissions, LIVE_STATE.missionTally, LIVE_STATE.myMissionVote,
-    LIVE_STATE.missionVoters, LIVE_STATE.missions, LIVE_STATE.activeMissions, LIVE_STATE.missionLevel, Array.from(LIVE_STATE.missionSelection)]);
+    LIVE_STATE.missionVoters, LIVE_STATE.missions, LIVE_STATE.activeMissions, LIVE_STATE.missionLevel, Array.from(LIVE_STATE.missionSelection), LIVE_STATE.missionsView, LIVE_STATE.showArchived, LIVE_STATE.diaryEntries]);
 }
 // Nunca roda dois ciclos ao mesmo tempo: se chegar outro pedido no meio, ele entra na fila e roda UMA vez no fim.
 function refreshLive(){
@@ -1901,6 +1920,7 @@ async function refreshLiveOnce(){
   else lastLiveRenderSig = '';
   const markersSig = JSON.stringify(LIVE_STATE.presence.filter(a=>a.online).map(a=>[a.userId||a.agentId, a.displayName, a.status, a.locationId, a.districtId, a.regionId, a.visibleToAgents]));
   if (markersSig !== lastMarkersSig){ lastMarkersSig = markersSig; renderMarkers(); }
+  renderMissionIndicators();
   updateLiveHud();
   if (freshlyNew.length){
     persistSeenLiveIds();
@@ -1910,8 +1930,8 @@ async function refreshLiveOnce(){
     if (!seenLiveIsFreshBootstrap){
       playAudio('live_alert');
       const first = freshlyNew[0];
-      const headingFor = {event:(['HIGH','CRITICAL'].includes(first.item.severity)?'[ AVISO IMPORTANTE ]':'[ NOVO EVENTO ]'), transmission:'[ RÁDIO L.O.B. ]', file:'[ ARQUIVO COMPARTILHADO ]', news:'[ NOVA NOTÍCIA ]', mission_round:'[ VOTAÇÃO ABERTA ]', mission_result:'[ MISSÃO ESCOLHIDA ]', mission_active:'[ NOVO CASO ATIVO ]', mission_emergency:'[ 🚨 EMERGÊNCIA ATIVADA ]', crit_alert:'[ ⚠ CONDIÇÃO CRÍTICA ]'};
-      const labelFor = {event: first.item.title||'Novo evento disponível.', transmission: first.item.body||first.item.sender||'Nova transmissão disponível.', file: (first.item.owner||'Um agente')+' compartilhou "'+(first.item.title||'um arquivo')+'"', news: first.item.title||'Nova notícia publicada.', mission_round: first.item.title, mission_result: first.item.title, mission_active: first.item.title, mission_emergency: first.item.title, crit_alert: first.item.title};
+      const headingFor = {event:(['HIGH','CRITICAL'].includes(first.item.severity)?'[ AVISO IMPORTANTE ]':'[ NOVO EVENTO ]'), transmission:'[ RÁDIO L.O.B. ]', file:'[ ARQUIVO COMPARTILHADO ]', news:'[ NOVA NOTÍCIA ]', mission_round:'[ VOTAÇÃO ABERTA ]', mission_result:'[ MISSÃO ESCOLHIDA ]', mission_active:'[ NOVO CASO ATIVO ]', mission_emergency:'[ 🚨 EMERGÊNCIA ATIVADA ]', crit_alert:'[ ⚠ CONDIÇÃO CRÍTICA ]', clue:'[ 🔎 NOVA PISTA ]'};
+      const labelFor = {event: first.item.title||'Novo evento disponível.', transmission: first.item.body||first.item.sender||'Nova transmissão disponível.', file: (first.item.owner||'Um agente')+' compartilhou "'+(first.item.title||'um arquivo')+'"', news: first.item.title||'Nova notícia publicada.', mission_round: first.item.title, mission_result: first.item.title, mission_active: first.item.title, mission_emergency: first.item.title, crit_alert: first.item.title, clue: first.item.title};
       const heading = headingFor[first.kind];
       const label = freshlyNew.length>1 ? freshlyNew.length+' novos registros disponíveis' : labelFor[first.kind];
       showDiscoveryToast(heading, label);
@@ -1963,6 +1983,7 @@ function renderLivePanel(){
   body.querySelectorAll('[data-del-event]').forEach(button=>button.addEventListener('click',(ev)=>{ ev.stopPropagation(); deleteLiveRecord('event', button.dataset.delEvent); }));
   body.querySelectorAll('[data-del-transmission]').forEach(button=>button.addEventListener('click',(ev)=>{ ev.stopPropagation(); deleteLiveRecord('transmission', button.dataset.delTransmission); }));
   wireMissionsTabButtons(body);
+  wireMissionsTabExtras(body);
 }
 
 /* ============================================================================
@@ -1979,7 +2000,7 @@ const MISSION_ENTITY_NAMES=['O Vazio','A Carne','O Sinal','A Máscara','O Abismo
 const TRIGGER_WHEN_LABEL={completed:'Se for concluída',failed:'Se fracassar',ignored:'Se for ignorada',chaos_gte:'Se Caos ≥',crime_gte:'Se Criminalidade ≥',anomalies_gte:'Se Anomalias ≥',conflict_gte:'Se Conflito ≥',entity_gte:'Se influência da entidade ≥'};
 const TRIGGER_ACTION_LABEL={unlock_mission:'desbloqueia a missão',stat_delta:'altera o estado de Karsk',reveal_clue:'libera uma pista secreta'};
 const CONS_FIELDS=[['chaos','Caos'],['crime','Crim.'],['anomalies','Anom.'],['conflict','Confl.'],['corporate','Corp.'],['entity','Entid.'],['lob','L.O.B.']];
-const CAMPAIGN_LOG_ICON={vote:'🗳',ignored:'⚠',resolve:'✅',advance:'▶',emergency:'🚨',trigger:'🔔',manual:'✏'};
+const CAMPAIGN_LOG_ICON={vote:'🗳',ignored:'⚠',resolve:'✅',advance:'▶',emergency:'🚨',trigger:'🔔',manual:'✏',clue:'🔎'};
 
 /* ---------- carregamento de dados ---------- */
 async function refreshMissionList(batch){
@@ -1987,6 +2008,7 @@ async function refreshMissionList(batch){
   if (batch && batch.missions){ LIVE_STATE.missions = batch.missions; return; }
   try{ const data = await onlineRequest('/missions?level='+LIVE_STATE.missionLevel); LIVE_STATE.missions = data.missions||[]; }
   catch(e){ LIVE_STATE.missions = []; }
+  await refreshMapMissions(); renderMissionIndicators(); // depois de uma ação do admin o mapa já reflete
 }
 async function refreshAllMissions(){
   if (!ONLINE_API_BASE || STATE.role!=='admin') return;
@@ -2052,6 +2074,7 @@ function missionAdminRowHTML(m){
     (m.status==='draft'?'<br><label style="font-size:9px"><input type="checkbox" data-mission-select="'+liveText(m.id)+'" '+(checked?'checked':'')+'> p/ votação</label>':'')+
     (m.status==='active'?'<br><button class="live-del-btn" data-mission-resolve="completed:'+liveText(m.id)+'">CONCLUIR</button><button class="live-del-btn" data-mission-resolve="failed:'+liveText(m.id)+'">FRACASSAR</button>':'')+
     '<br><button class="live-del-btn" data-mission-expand="'+liveText(m.id)+'">ABRIR</button>'+
+    '<button class="live-del-btn" data-mission-duplicate="'+liveText(m.id)+'">DUPLICAR</button>'+
     '<button class="live-del-btn" data-mission-delete="'+liveText(m.id)+'">EXCLUIR</button>'+
     '</span></div>';
 }
@@ -2084,6 +2107,7 @@ function alertsBannerHTML(){
 
 function renderMissionsTabHTML(){
   if (!ONLINE_API_BASE) return '<div class="live-empty">As missões precisam do backend online (parâmetro ?api=) — elas dependem de coordenar votos e o estado da campanha entre os agentes.</div>';
+  if (STATE.role!=='admin' && LIVE_STATE.missionsView==='diary') return diaryViewHTML();
   let html = campaignPanelHTML() + alertsBannerHTML();
   const round = LIVE_STATE.missionRound;
   if (round && round.status==='voting'){
@@ -2103,15 +2127,19 @@ function renderMissionsTabHTML(){
       '<select id="mission-level-select">'+Array.from({length:10},(_,i)=>'<option value="'+(i+1)+'" '+(LIVE_STATE.missionLevel===i+1?'selected':'')+'>NÍVEL '+(i+1)+'</option>').join('')+'</select>'+
       '<button data-mission-generate="1">🎲 GERAR MISSÕES</button>'+
       '<button data-mission-create="1">+ CRIAR MANUAL</button>'+
+      '<button data-mission-board="1">🕸️ QUADRO INVESTIGATIVO</button>'+
       ((!round || round.status!=='voting') ? '<button data-mission-open-round="1">ABRIR VOTAÇÃO COM SELECIONADAS</button>' : '')+
+      '<label style="font-size:10px"><input type="checkbox" data-show-archived="1" '+(LIVE_STATE.showArchived?'checked':'')+'> arquivadas</label>'+
       '</div>';
     html += '<div class="live-meta" style="margin-top:8px">MISSÕES DO NÍVEL '+LIVE_STATE.missionLevel+'</div>';
-    const others = LIVE_STATE.missions.filter(m=>m.status!=='active');
+    const others = LIVE_STATE.missions.filter(m=>m.status!=='active' && (LIVE_STATE.showArchived || m.status!=='archived'));
     html += others.length ? others.map(m=>missionAdminRowHTML(m)).join('') : '<div class="live-empty">NENHUMA MISSÃO NESTE NÍVEL AINDA.</div>';
   } else {
     html += '<div class="live-meta" style="margin-top:12px">CASOS ATIVOS ('+active.length+')</div>';
     html += active.length ? active.map(m=>missionAgentCardHTML(m,false)).join('') : (round && round.status==='voting' ? '' : '<div class="live-empty">NENHUM CASO ATIVO NO MOMENTO.</div>');
+    html += '<div class="live-admin-actions" style="margin-top:12px"><button data-diary-open="1">📔 DIÁRIO DA CAMPANHA</button></div>';
   }
+  if ((LIVE_STATE.mapMissions||[]).length) html += '<div class="mut" style="font-size:10px;margin-top:12px;line-height:1.6">No mapa: 🔴 emergência · 🟡 caso ativo · 🟣 anomalia · ⚫ criminalidade · 🔵 operação L.O.B. concluída</div>';
   return html;
 }
 
@@ -2126,11 +2154,15 @@ function openCampaignNotesPanel(title, notes){
 }
 async function openCampaignLogPanel(){
   let entries = [];
-  try{ entries = (await onlineRequest('/campaign/log?limit=150')).entries||[]; }catch(e){}
+  try{ entries = (await onlineRequest('/campaign/log?limit=300')).entries||[]; }catch(e){}
+  const byLevel = new Map();
+  entries.forEach(e=>{ if (!byLevel.has(e.level)) byLevel.set(e.level, []); byLevel.get(e.level).push(e); });
+  const bodyHTML = entries.length
+    ? Array.from(byLevel.keys()).sort((a,b)=>b-a).map(lv=>'<div class="cap" style="margin-top:12px;color:var(--phosphor)">NÍVEL '+lv+' · '+byLevel.get(lv).length+' registro(s)</div>'+
+        byLevel.get(lv).map(e=>'<div class="audit-row"><strong>'+(CAMPAIGN_LOG_ICON[e.kind]||'•')+'</strong> '+escapeHTML(e.text)+'<br>'+new Date(e.created_at).toLocaleString('pt-BR')+'</div>').join('')).join('')
+    : '<div class="mut">Nenhum acontecimento registrado ainda.</div>';
   const html = '<div class="admin-form-head"><div class="afh-eyebrow">L.O.B. // CAMPANHA</div><div class="afh-title">HISTÓRICO DA CAMPANHA</div></div>'+
-    '<div class="admin-form-body">'+
-    (entries.length ? entries.map(e=>'<div class="audit-row"><strong>'+(CAMPAIGN_LOG_ICON[e.kind]||'•')+' NÍVEL '+e.level+'</strong> · '+escapeHTML(e.text)+'<br>'+new Date(e.created_at).toLocaleString('pt-BR')+'</div>').join('') : '<div class="mut">Nenhum acontecimento registrado ainda.</div>')+
-    '<div class="admin-btn-row" style="margin-top:14px"><button class="admin-btn" id="cl-close">FECHAR</button></div></div>';
+    '<div class="admin-form-body">'+bodyHTML+'<div class="admin-btn-row" style="margin-top:14px"><button class="admin-btn" id="cl-close">FECHAR</button></div></div>';
   adminFormPanelEl.innerHTML = html; adminFormPanelEl.classList.add('open');
   document.getElementById('cl-close').addEventListener('click', closeAdminForm);
 }
@@ -2275,13 +2307,22 @@ function consequenceRowHTML(label, key, consequences){
   return '<div class="mut" style="font-size:10px;margin-top:8px">'+label+'</div><div style="display:flex;gap:5px;flex-wrap:wrap">'+
     CONS_FIELDS.map(([k,l])=>'<label style="font-size:9px">'+l+'<br><input type="number" data-cons="'+key+':'+k+'" value="'+(c[k]||0)+'" style="width:58px"></label>').join('')+'</div>';
 }
-function cluesListHTML(m){
-  return (m.clues||[]).map(c=>
-    '<div class="locker-row" style="padding:8px 10px;margin-bottom:6px"><div class="locker-row-head"><span>'+escapeHTML(c.text)+
-    '<div class="locker-row-meta">'+(MISSION_CLUE_CATEGORY_LABEL[c.category]||c.category)+' · '+(c.visibility==='secreto'?'🔒 SECRETA':'👁 PÚBLICA')+(c.reveals?' · revela: '+escapeHTML(c.reveals):'')+'</div></span>'+
-    '<div class="locker-row-actions"><button data-clue-toggle="'+liveText(c.id)+'">'+(c.visibility==='secreto'?'TORNAR PÚBLICA':'TORNAR SECRETA')+'</button><button data-clue-delete="'+liveText(c.id)+'">EXCLUIR</button></div>'+
-    '</div></div>'
-  ).join('') || '<div class="mut">Nenhuma pista ainda.</div>';
+function cluesListHTML(m, all){
+  const others = (all||[]).filter(x=>x.id!==m.id && x.status!=='archived');
+  return (m.clues||[]).map(c=>{
+    const parentOpts = '<option value="">— nenhuma —</option>'+(m.clues||[]).filter(x=>x.id!==c.id).map(x=>'<option value="'+liveText(x.id)+'" '+(c.unlockedByClueId===x.id?'selected':'')+'>'+escapeHTML(String(x.text).slice(0,40))+'</option>').join('');
+    const targetOpts = '<option value="">— nenhuma —</option>'+others.map(x=>'<option value="'+liveText(x.id)+'" '+(c.revealsMissionId===x.id?'selected':'')+'>'+escapeHTML((x.code?x.code+' · ':'')+x.title)+'</option>').join('');
+    return '<div class="locker-row" style="padding:8px 10px;margin-bottom:6px"><div class="locker-row-head"><span>'+escapeHTML(c.text)+
+      '<div class="locker-row-meta">'+(MISSION_CLUE_CATEGORY_LABEL[c.category]||c.category)+' · '+(c.visibility==='secreto'?'🔒 SECRETA':'👁 PÚBLICA')+(c.found?' · ✔ ENCONTRADA':'')+(c.reveals?' · revela: '+escapeHTML(c.reveals):'')+'</div></span>'+
+      '<div class="locker-row-actions"><button data-clue-found="'+liveText(c.id)+'">'+(c.found?'DESMARCAR':'MARCAR ENCONTRADA')+'</button><button data-clue-toggle="'+liveText(c.id)+'">'+(c.visibility==='secreto'?'TORNAR PÚBLICA':'TORNAR SECRETA')+'</button><button data-clue-delete="'+liveText(c.id)+'">EXCLUIR</button></div></div>'+
+      '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:6px;font-size:10px"><label>LIBERADA POR (revelação gradual)<br><select data-clue-parent="'+liveText(c.id)+'">'+parentOpts+'</select></label>'+
+      '<label>APONTA PARA A MISSÃO (quadro investigativo)<br><select data-clue-target="'+liveText(c.id)+'">'+targetOpts+'</select></label></div></div>';
+  }).join('') || '<div class="mut">Nenhuma pista ainda.</div>';
+}
+function regionSelectHTML(m){
+  const ents = Object.values(ENTITIES).filter(e=>typeof e.x==='number' && typeof e.y==='number');
+  return '<div class="admin-field"><label>LIGADA AO LOCAL DO MAPA (vira um indicador colorido)</label><select id="md-region"><option value="">— nenhum —</option>'+
+    ents.map(e=>'<option value="'+escapeHTML(e.id)+'" '+(m.regionId===e.id?'selected':'')+'>'+escapeHTML(e.name+' ('+e.kind+')')+'</option>').join('')+'</select></div>';
 }
 function describeTrigger(t, all){
   const when = TRIGGER_WHEN_LABEL[t.when]||t.when;
@@ -2323,6 +2364,7 @@ function renderMissionDetailPanel(m){
     '<div class="admin-field"><label>TIPO DE MISSÃO</label><select id="md-kind"><option value="normal" '+(m.kind!=='emergencial'?'selected':'')+'>Normal</option><option value="emergencial" '+(m.kind==='emergencial'?'selected':'')+'>Emergência crítica</option></select></div>'+
     '<div class="admin-field"><label>PRIORIDADE</label><select id="md-priority">'+Object.keys(MISSION_PRIORITY_LABEL).map(p=>'<option value="'+p+'" '+(m.priority===p?'selected':'')+'>'+MISSION_PRIORITY_LABEL[p]+'</option>').join('')+'</select></div>'+
     '<div class="admin-field"><label>STATUS</label><select id="md-status">'+Object.keys(MISSION_STATUS_LABEL).map(s=>'<option value="'+s+'" '+(m.status===s?'selected':'')+'>'+MISSION_STATUS_LABEL[s]+'</option>').join('')+'</select></div>'+
+    regionSelectHTML(m)+
     '<div class="admin-field"><label>RESUMO PARA O AGENTE (sem spoiler)</label><textarea id="md-summary-agent" rows="3">'+escapeHTML(m.summaryAgent||'')+'</textarea></div>'+
     '<div style="margin-top:14px;color:var(--phosphor);font-size:11px">👁 VISÃO DO MESTRE (só o admin vê)</div>'+
     '<div class="admin-field"><label>O QUE REALMENTE ESTÁ ACONTECENDO</label><textarea id="md-summary-gm" rows="3">'+escapeHTML(m.summaryGm||'')+'</textarea></div>'+
@@ -2332,10 +2374,10 @@ function renderMissionDetailPanel(m){
     '<div class="admin-field"><label>DESFECHOS POSSÍVEIS</label>'+(m.outcomes||[]).map(o=>'<div class="mut" style="font-size:11px;margin:3px 0"><b>'+escapeHTML(o.label)+':</b> '+escapeHTML(o.text)+'</div>').join('')+'</div>'+
     '<div class="admin-field"><label>CONSEQUÊNCIAS (efeito no estado de Karsk)</label>'+consequenceRowHTML('Se concluída','completed',m.consequences)+consequenceRowHTML('Se ignorada (a cada nível em que continuar ignorada)','ignored',m.consequences)+consequenceRowHTML('Se fracassada','failed',m.consequences)+'</div>'+
     '<div style="margin-top:14px">PISTAS DA INVESTIGAÇÃO</div>'+
-    '<div id="md-clues">'+cluesListHTML(m)+'</div>'+
+    '<div id="md-clues">'+cluesListHTML(m, all)+'</div>'+
     '<div class="admin-btn-row" style="margin-top:6px"><button class="admin-btn" id="md-add-clue">+ ADICIONAR PISTA</button></div>'+
     triggersSectionHTML(m, all)+
-    '<div class="admin-btn-row" style="margin-top:18px"><button class="admin-btn primary" id="md-save">SALVAR</button><button class="admin-btn" id="md-close">FECHAR</button></div>'+
+    '<div class="admin-btn-row" style="margin-top:18px"><button class="admin-btn primary" id="md-save">SALVAR</button><button class="admin-btn" id="md-duplicate">DUPLICAR</button><button class="admin-btn" id="md-archive">'+(m.status==='archived'?'DESARQUIVAR':'ARQUIVAR')+'</button><button class="admin-btn" id="md-close">FECHAR</button></div>'+
     '</div>';
   adminFormPanelEl.innerHTML = html;
   adminFormPanelEl.classList.add('open');
@@ -2349,6 +2391,31 @@ function wireMissionDetailPanel(m){
     renderLivePanel();
   };
   document.getElementById('md-close').addEventListener('click', closeAdminForm);
+  document.getElementById('md-duplicate').addEventListener('click', async ()=>{
+    try{ await onlineRequest('/missions/'+m.id+'/duplicate', {method:'POST'}); playAudio('confirm'); }catch(e){ alert('Não foi possível duplicar.'); return; }
+    closeAdminForm(); await refreshMissionList(); renderLivePanel();
+  });
+  document.getElementById('md-archive').addEventListener('click', async ()=>{
+    const archiving = m.status!=='archived';
+    if (archiving && !window.confirm('Arquivar esta missão? Ela sai das listas e do quadro (dá pra ver marcando "arquivadas").')) return;
+    try{ await onlineRequest('/missions/'+m.id, {method:'PUT', body:JSON.stringify({status: archiving ? 'archived' : 'draft'})}); playAudio('confirm'); }catch(e){ alert('Não foi possível arquivar.'); return; }
+    closeAdminForm(); await refreshMissionList(); await refreshMissionRound(); renderLivePanel();
+  });
+  adminFormPanelEl.querySelectorAll('[data-clue-found]').forEach(btn=> btn.addEventListener('click', async ()=>{
+    const clue = (m.clues||[]).find(c=>c.id===btn.dataset.clueFound); if (!clue) return;
+    try{ await onlineRequest('/missions/clues/'+clue.id, {method:'PUT', body:JSON.stringify({found: !clue.found})}); playAudio('confirm'); }catch(e){ alert('Não foi possível atualizar a pista.'); }
+    await reopen();
+  }));
+  adminFormPanelEl.querySelectorAll('[data-clue-parent]').forEach(sel=> sel.addEventListener('change', async ()=>{
+    try{ await onlineRequest('/missions/clues/'+sel.dataset.clueParent, {method:'PUT', body:JSON.stringify({unlockedByClueId: sel.value || null})}); }
+    catch(e){ alert('Ligação inválida: a pista-mãe precisa ser desta missão e não pode formar um ciclo.'); }
+    await reopen();
+  }));
+  adminFormPanelEl.querySelectorAll('[data-clue-target]').forEach(sel=> sel.addEventListener('change', async ()=>{
+    try{ await onlineRequest('/missions/clues/'+sel.dataset.clueTarget, {method:'PUT', body:JSON.stringify({revealsMissionId: sel.value || null})}); }
+    catch(e){ alert('Não foi possível ligar a pista a essa missão.'); }
+    await reopen();
+  }));
   document.getElementById('md-save').addEventListener('click', async ()=>{
     const consequences = {};
     ['completed','ignored','failed'].forEach(key=>{
@@ -2361,7 +2428,7 @@ function wireMissionDetailPanel(m){
     const payload = {
       title: document.getElementById('md-title').value.trim(), type: document.getElementById('md-type').value.trim(),
       loc: document.getElementById('md-loc').value.trim(), kind: document.getElementById('md-kind').value, priority: document.getElementById('md-priority').value,
-      status: document.getElementById('md-status').value, summaryAgent: document.getElementById('md-summary-agent').value,
+      regionId: document.getElementById('md-region').value || null, status: document.getElementById('md-status').value, summaryAgent: document.getElementById('md-summary-agent').value,
       summaryGm: document.getElementById('md-summary-gm').value, hook: document.getElementById('md-hook').value,
       development: document.getElementById('md-development').value, climax: document.getElementById('md-climax').value,
       consequences
@@ -2425,6 +2492,174 @@ function wireMissionDetailPanel(m){
     await reopen();
   }));
 }
+
+/* ============================================================================
+   FASE 3 — indicadores no mapa, quadro investigativo, diário dos agentes
+   ============================================================================ */
+const IND_LABEL={emergency:'🔴 Emergência',active:'🟡 Caso ativo',anomaly:'🟣 Anomalia',crime:'⚫ Criminalidade',lob:'🔵 Operação L.O.B.',planned:'⚪ Planejado'};
+const IND_ORDER=['emergency','active','anomaly','crime','lob','planned'];
+const IND_ANOMALY_TYPES=['Anomalia','Criatura','Lugar impossível','Sinal','Culto','Experimento'];
+function missionIndicatorKind(m){
+  if (m.status==='active') return m.kind==='emergencial' ? 'emergency' : 'active';
+  if (m.status==='ignored' || m.status==='failed') return IND_ANOMALY_TYPES.includes(m.type) ? 'anomaly' : 'crime';
+  if (m.status==='completed') return 'lob';
+  return 'planned';
+}
+let lastIndicatorSig = '';
+function renderMissionIndicators(force){
+  if (!worldEl) return;
+  const list = (LIVE_STATE.mapMissions||[]);
+  const sig = STATE.role+'|'+JSON.stringify(list.map(m=>[m.id,m.regionId,m.status,m.kind,m.type]).sort());
+  if (!force && sig===lastIndicatorSig) return;
+  lastIndicatorSig = sig;
+  let layer = document.getElementById('mission-indicators');
+  if (!layer){ layer = document.createElement('div'); layer.id = 'mission-indicators'; layer.className = 'world-layer'; worldEl.appendChild(layer); }
+  layer.innerHTML = '';
+  const byRegion = new Map();
+  list.forEach(m=>{
+    const ent = ENTITIES[m.regionId];
+    if (!ent || typeof ent.x!=='number' || typeof ent.y!=='number') return;
+    if ((typeof canViewEntity==='function' && !canViewEntity(ent)) || isSecretHidden(ent)) return; // respeita as permissões da conta
+    if (!byRegion.has(m.regionId)) byRegion.set(m.regionId, []);
+    byRegion.get(m.regionId).push(m);
+  });
+  byRegion.forEach((ms, regionId)=>{
+    const ent = ENTITIES[regionId];
+    const kinds = ms.map(missionIndicatorKind);
+    const kind = IND_ORDER.find(k=>kinds.includes(k));
+    const el = document.createElement('div');
+    el.className = 'mission-ind ind-'+kind+(ms.length>1?' multi':'');
+    el.style.left = ent.x+'%'; el.style.top = ent.y+'%';
+    el.dataset.region = regionId; el.dataset.kind = kind;
+    el.title = ent.name+'\n'+ms.map(m=>(MISSION_STATUS_LABEL[m.status]||m.status)+': '+m.title).join('\n');
+    if (ms.length>1) el.textContent = String(ms.length);
+    el.addEventListener('click', ev=>{ ev.stopPropagation(); if (mapGestureMovedFar) return; onMissionIndicatorClick(ms); });
+    layer.appendChild(el);
+  });
+}
+function onMissionIndicatorClick(ms){
+  if (STATE.role==='admin'){
+    if (ms.length===1){ openMissionDetailPanel(ms[0].id); return; }
+    openMissionPickPanel(ms); return;
+  }
+  LIVE_STATE.activeTab = 'missions'; LIVE_STATE.missionsView = 'main';
+  openLivePanel();
+  showDiscoveryToast('[ CASO NO MAPA ]', ms.map(m=>m.title).join(' · '));
+}
+function openMissionPickPanel(ms){
+  const html = '<div class="admin-form-head"><div class="afh-eyebrow">L.O.B. // MAPA</div><div class="afh-title">CASOS NESTE LOCAL</div></div><div class="admin-form-body">'+
+    ms.map(m=>'<div class="audit-row"><strong>'+escapeHTML(m.title)+'</strong> · '+(MISSION_STATUS_LABEL[m.status]||m.status)+'<br><button class="admin-btn" data-pick-open="'+escapeHTML(m.id)+'">ABRIR</button></div>').join('')+
+    '<div class="admin-btn-row" style="margin-top:14px"><button class="admin-btn" id="mp-close">FECHAR</button></div></div>';
+  adminFormPanelEl.innerHTML = html; adminFormPanelEl.classList.add('open');
+  document.getElementById('mp-close').addEventListener('click', closeAdminForm);
+  adminFormPanelEl.querySelectorAll('[data-pick-open]').forEach(b=> b.addEventListener('click', ()=> openMissionDetailPanel(b.dataset.pickOpen)));
+}
+async function refreshMapMissions(batch){
+  if (!ONLINE_API_BASE) return;
+  if (batch && batch.mapMissions){ LIVE_STATE.mapMissions = batch.mapMissions; return; }
+  try{ LIVE_STATE.mapMissions = (await onlineRequest('/missions/map')).missions || []; }catch(e){ LIVE_STATE.mapMissions = []; }
+}
+
+/* ---------- Diário da campanha (agentes) ---------- */
+function diaryViewHTML(){
+  const entries = LIVE_STATE.diaryEntries||[];
+  let html = '<div class="live-admin-actions"><button data-diary-back="1">← VOLTAR</button></div><div class="live-meta">📔 DIÁRIO DA CAMPANHA</div>';
+  if (!entries.length) return html + '<div class="live-empty">AINDA NÃO HÁ REGISTROS.</div>';
+  const byLevel = new Map();
+  entries.forEach(e=>{ if (!byLevel.has(e.level)) byLevel.set(e.level, []); byLevel.get(e.level).push(e); });
+  Array.from(byLevel.keys()).sort((a,b)=>b-a).forEach(lv=>{
+    html += '<div class="live-meta" style="margin-top:10px">NÍVEL '+lv+'</div>'+
+      byLevel.get(lv).map(e=>'<div class="live-row"><span>'+liveText(e.text)+'</span><span class="live-meta">'+new Date(e.created_at).toLocaleString('pt-BR')+'</span></div>').join('');
+  });
+  return html;
+}
+
+/* ---------- Quadro investigativo (admin) ---------- */
+const BOARD_STATUS_COLOR={active:'#d5b86b',ignored:'#bd5858',completed:'#6fb194',failed:'#8a4040',voting:'#6f8fd0',draft:'#7a8090',locked:'#5a606c'};
+function boardTrunc(s,n){ s=String(s||''); return s.length>n ? s.slice(0,n-1)+'…' : s; }
+async function openInvestigationBoard(showAll){
+  await refreshAllMissions();
+  const all = (LIVE_STATE.allMissions||[]).filter(m=>m.status!=='archived');
+  const byId = new Map(all.map(m=>[m.id,m]));
+  const edges = []; const seen = new Set();
+  const addEdge = (e)=>{ const k = e.kind+'|'+e.from+'|'+e.to+'|'+e.label; if (seen.has(k) || e.from===e.to) return; seen.add(k); edges.push(e); };
+  all.forEach(m=>{
+    (m.clues||[]).forEach(c=>{ if (c.revealsMissionId && byId.has(c.revealsMissionId)) addEdge({from:m.id, to:c.revealsMissionId, label:(c.visibility==='secreto'?'🔒 ':'')+boardTrunc(c.text,34), kind:'clue'}); });
+    (m.triggers||[]).forEach(t=>{ if (t.action==='unlock_mission' && t.targetMissionId && byId.has(t.targetMissionId)) addEdge({from:m.id, to:t.targetMissionId, label:'gatilho: '+(TRIGGER_WHEN_LABEL[t.when]||t.when)+(t.value?' '+t.value:''), kind:'trigger'}); });
+    if (m.triggeredBy && byId.has(m.triggeredBy)) addEdge({from:m.triggeredBy, to:m.id, label:'gerou', kind:'spawn'});
+  });
+  const connected = new Set(); edges.forEach(e=>{ connected.add(e.from); connected.add(e.to); });
+  const nodes = all.filter(m=> showAll || connected.has(m.id) || m.status==='active' || m.status==='ignored');
+  const levels = Array.from(new Set(nodes.map(m=>m.level))).sort((a,b)=>a-b);
+  const COLW=270, ROWH=96, W=200, H=58, PADX=50, PADY=60;
+  const pos = new Map(); const rowsPerLevel = {};
+  nodes.forEach(m=>{
+    const col = levels.indexOf(m.level); rowsPerLevel[m.level] = (rowsPerLevel[m.level]||0);
+    pos.set(m.id, { x: PADX + col*COLW, y: PADY + rowsPerLevel[m.level]*ROWH });
+    rowsPerLevel[m.level]++;
+  });
+  const svgW = PADX*2 + Math.max(1,levels.length)*COLW, svgH = PADY + (Math.max(1, ...Object.values(rowsPerLevel)))*ROWH + 30;
+  const EDGE_STYLE = { clue:'stroke="#b3a36a" stroke-width="1.8"', trigger:'stroke="#6f8fd0" stroke-width="1.6" stroke-dasharray="7 5"', spawn:'stroke="#9a6fe0" stroke-width="1.6" stroke-dasharray="2 5"' };
+  let svg = '<svg xmlns="http://www.w3.org/2000/svg" width="'+svgW+'" height="'+svgH+'" viewBox="0 0 '+svgW+' '+svgH+'" style="font-family:var(--font-mono,monospace)">'+
+    '<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b3a36a"/></marker></defs>';
+  levels.forEach((lv,i)=>{ svg += '<text x="'+(PADX+i*COLW)+'" y="30" fill="#8a8f9c" font-size="12" letter-spacing="2">NÍVEL '+lv+'</text>'; });
+  edges.forEach(e=>{
+    const a = pos.get(e.from), b = pos.get(e.to); if (!a || !b) return;
+    const x1 = a.x+W, y1 = a.y+H/2, x2 = b.x, y2 = b.y+H/2;
+    const same = b.x<=a.x;
+    const sx = same ? a.x+W/2 : x1, sy = same ? a.y+H : y1, ex = same ? b.x+W/2 : x2, ey = same ? b.y : y2;
+    const c1x = same ? sx : sx+80, c2x = same ? ex : ex-80, c1y = same ? sy+50 : sy, c2y = same ? ey-50 : ey;
+    const mx = (sx+ex)/2, my = (sy+ey)/2;
+    svg += '<g class="board-edge" data-board-open="'+escapeHTML(e.from)+'" style="cursor:pointer">'+
+      '<path d="M'+sx+','+sy+' C'+c1x+','+c1y+' '+c2x+','+c2y+' '+ex+','+ey+'" fill="none" '+EDGE_STYLE[e.kind]+' marker-end="url(#arr)" opacity=".85"/>'+
+      '<text x="'+mx+'" y="'+(my-6)+'" text-anchor="middle" font-size="10" fill="#e8e2c8" stroke="#080a0e" stroke-width="4" paint-order="stroke">'+escapeHTML(e.label)+'</text></g>';
+  });
+  nodes.forEach(m=>{
+    const p = pos.get(m.id); const col = BOARD_STATUS_COLOR[m.status]||'#7a8090'; const em = m.kind==='emergencial';
+    svg += '<g class="board-node" data-board-open="'+escapeHTML(m.id)+'" style="cursor:pointer">'+
+      '<rect x="'+p.x+'" y="'+p.y+'" width="'+W+'" height="'+H+'" rx="8" fill="#10131a" stroke="'+(em?'#d93a3a':col)+'" stroke-width="'+(em?2.6:1.8)+'"/>'+
+      '<text x="'+(p.x+10)+'" y="'+(p.y+22)+'" font-size="12" font-weight="700" fill="#f1ede0">'+(em?'🚨 ':'')+escapeHTML(boardTrunc((m.code?m.code+' · ':'')+m.title,26))+'</text>'+
+      '<text x="'+(p.x+10)+'" y="'+(p.y+42)+'" font-size="10" fill="'+col+'">'+escapeHTML((MISSION_STATUS_LABEL[m.status]||m.status)+' · '+(m.type||'—'))+'</text></g>';
+  });
+  svg += '</svg>';
+  const old = document.getElementById('investigation-overlay'); if (old) old.remove();
+  const ov = document.createElement('div'); ov.id = 'investigation-overlay';
+  ov.style.cssText = 'position:fixed;inset:3%;z-index:5000;background:rgba(8,10,14,.97);border:1px solid var(--brass,#a07f42);box-shadow:0 0 50px rgba(0,0,0,.85);display:flex;flex-direction:column;font-family:var(--font-mono,monospace);color:#e8e2c8';
+  ov.innerHTML = '<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid rgba(160,127,66,.5)">'+
+    '<strong style="letter-spacing:.15em;color:var(--phosphor,#d5b86b)">🕸️ QUADRO INVESTIGATIVO</strong>'+
+    '<span style="font-size:11px;opacity:.8">'+nodes.length+' caso(s) · '+edges.length+' ligação(ões)</span>'+
+    '<span style="font-size:10px;opacity:.85">— pista · - - gatilho · ··· gerou</span>'+
+    '<label style="font-size:11px;margin-left:auto"><input type="checkbox" id="board-showall" '+(showAll?'checked':'')+'> mostrar casos sem ligações</label>'+
+    '<button class="admin-btn" id="board-close">FECHAR (ESC)</button></div>'+
+    '<div style="overflow:auto;flex:1;padding:6px">'+(edges.length ? '' : '<div class="live-empty" style="padding:14px;line-height:1.6">Nenhuma ligação ainda. Ligue uma pista a outra missão ("aponta para") no painel da missão, ou crie um gatilho "desbloqueia a missão". Lotes gerados com "GERAR MISSÕES" já nascem ligados por pistas secretas.</div>')+svg+'</div>';
+  document.body.appendChild(ov);
+  const close = ()=>{ ov.remove(); document.removeEventListener('keydown', onKey); };
+  const onKey = ev=>{ if (ev.key==='Escape') close(); };
+  document.addEventListener('keydown', onKey);
+  document.getElementById('board-close').addEventListener('click', close);
+  document.getElementById('board-showall').addEventListener('change', ev=>{ close(); openInvestigationBoard(ev.target.checked); });
+  ov.querySelectorAll('[data-board-open]').forEach(g=> g.addEventListener('click', ()=>{ const id = g.dataset.boardOpen; close(); openMissionDetailPanel(id); }));
+}
+
+/* ---------- ligações extras dos botões da aba MISSÕES ---------- */
+function wireMissionsTabExtras(body){
+  const boardBtn = body.querySelector('[data-mission-board]');
+  if (boardBtn) boardBtn.addEventListener('click', ()=> openInvestigationBoard(false));
+  body.querySelectorAll('[data-mission-duplicate]').forEach(btn=> btn.addEventListener('click', async ()=>{
+    try{ await onlineRequest('/missions/'+btn.dataset.missionDuplicate+'/duplicate', {method:'POST'}); playAudio('confirm'); }catch(e){ alert('Não foi possível duplicar.'); }
+    await refreshMissionList(); renderLivePanel();
+  }));
+  const arch = body.querySelector('[data-show-archived]');
+  if (arch) arch.addEventListener('change', ()=>{ LIVE_STATE.showArchived = arch.checked; renderLivePanel(); });
+  const diaryBtn = body.querySelector('[data-diary-open]');
+  if (diaryBtn) diaryBtn.addEventListener('click', async ()=>{
+    try{ LIVE_STATE.diaryEntries = (await onlineRequest('/campaign/history')).entries || []; }catch(e){ LIVE_STATE.diaryEntries = []; }
+    LIVE_STATE.missionsView = 'diary'; renderLivePanel();
+  });
+  const back = body.querySelector('[data-diary-back]');
+  if (back) back.addEventListener('click', ()=>{ LIVE_STATE.missionsView = 'main'; renderLivePanel(); });
+}
+
 
 async function deleteLiveRecord(kind, id){
   if (STATE.role!=='admin') return;
@@ -3269,6 +3504,7 @@ function renderAll(){
   renderBuildings();
   renderUrbanAreas();
   updateVisibility(true);
+  renderMissionIndicators(true);
   renderBreadcrumbs();
 }
 
@@ -3545,6 +3781,7 @@ function updateVisibility(force){
   const zoom = STATE.camera.zoom;
   if (!force && !visibilityDirty && Math.abs(zoom - lastVisibilityZoom) < 0.002) return; // só arrastando: nada a recalcular
   visibilityDirty = false; lastVisibilityZoom = zoom;
+  if (worldEl) worldEl.style.setProperty('--inv-zoom', Math.max(0.4, Math.min(2.2, 1/zoom)).toFixed(3)); // indicadores mantêm tamanho na tela
 
   // district shapes + labels fade in past zoom 1.05
   const distOpacity = zoom > 1.05 ? 1 : Math.max(0, (zoom-0.85)/0.2);
